@@ -5,6 +5,10 @@ Recommender systems are widely used to personalize content and improve user enga
 
 The system leverages both book metadata and user–item interaction data to improve recommendation relevance.
 
+## Live Demo
+
+[![Launch BookLens](https://img.shields.io/badge/Live_Demo-Launch_BookLens-2E5944?style=for-the-badge&logo=streamlit&logoColor=white)](https://booklens-discovery.streamlit.app/)
+
 ---
 
 ## Problem Statement
