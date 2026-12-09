@@ -1,3 +1,67 @@
+import html
+import re
+import os
+from datetime import date
+import pandas as pd
+import requests
+import streamlit as st
+from online_catalogue import search,query_for,related_query,rank_related
+
+st.set_page_config(page_title='BookLens | Live Book Discovery',page_icon='📚',layout='wide')
+st.markdown('''<style>
+.block-container{max-width:1220px;padding-top:2rem;padding-bottom:3rem}
+.hero{background:linear-gradient(115deg,#19382c,#42634b);border-radius:22px;padding:2.3rem;color:#fff;margin-bottom:1.5rem}.hero small{color:#f3d8a2;letter-spacing:.16em;font-weight:700}.hero h1{color:white;font-family:Georgia,serif;font-size:clamp(1.9rem,4vw,3.3rem);line-height:1.12;margin:.6rem 0}.hero p{color:#e0e9df;max-width:720px;margin:0}.cover{height:215px;border-radius:11px;background:#e8ddc7;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;margin-bottom:12px}.cover span{position:absolute;color:#304b3b;text-align:center;font:1.1rem Georgia;padding:12px}.cover img{height:100%;width:100%;object-fit:contain;position:relative;color:#304b3b;text-align:center;font:1.1rem Georgia}.booktitle{font:700 1.1rem/1.35 Georgia;min-height:2.7em;overflow-wrap:anywhere}.author{font-size:.88rem;opacity:.85;margin:5px 0 8px}.stButton button{border-radius:9px}
+</style>''',unsafe_allow_html=True)
+
+@st.cache_data(ttl=3600,max_entries=256,show_spinner=False)
+def live(q,page=1,limit=18): return search(q,page,limit)
+
+@st.cache_resource
+def research():
+    from recommendation_core import load_artifacts
+    return load_artifacts()
+
+for key,default in [('reading',{}),('online_query',''),('online_page',1),('seed',None),('related_result',None)]:
+    if key not in st.session_state: st.session_state[key]=default
+
+def hero(label,title,desc):
+    st.markdown(f'<div class="hero"><small>BOOKLENS / {label}</small><h1>{title}</h1><p>{desc}</p></div>',unsafe_allow_html=True)
+
+def lookup(q,page=1,limit=18):
+    try:
+        with st.spinner('Searching Open Library…'): return live(q,page,limit)
+    except requests.HTTPError as exc:
+        code=exc.response.status_code if exc.response is not None else 0
+        st.warning('Open Library is rate limiting requests. Try again later.' if code==429 else f'Online catalogue unavailable (HTTP {code}). Try again later.')
+    except (requests.RequestException,ValueError,TypeError): st.warning('Could not reach the online catalogue. Try again later.')
+    return None
+
+def save(b): st.session_state.reading[b['id']]=b
+
+def card(b,key,score=None,online=True):
+    with st.container(border=True):
+        title=html.escape(b['title']); author=html.escape(', '.join(b['authors']) or 'Unknown author')
+        # Covers are constructed from validated numeric IDs or ISBNs, not arbitrary external HTML.
+        cover=html.escape(b.get('cover',''),quote=True)
+        cover_content = (
+            f'<img src="{cover}" alt="{title}" loading="lazy" referrerpolicy="no-referrer">'
+            if cover else f'<span>{title}</span>'
+        )
+        st.markdown(f'<div class="cover">{cover_content}</div><div class="booktitle">{title}</div><div class="author">{author}</div>',unsafe_allow_html=True)
+        st.caption(str(b.get('year') or 'Year unavailable')+' · '+b['source'])
+        if b.get('rating') is not None:
+            st.caption(f"★ {float(b['rating']):.2f}/5 · {b.get('rating_count') or 0} ratings")
+        if score is not None: st.caption(f'Metadata similarity: {score:.1%}' if online else f'Research similarity: {score:.1%}')
+        if b.get('detail'): st.caption(b['detail'])
+        with st.expander('Book details'):
+            st.write('Subjects: '+(', '.join(b['subjects'][:8]) or 'Not available'))
+            if b.get('editions'): st.write(f"Editions: {b['editions']}")
+            if b.get('url'): st.link_button('View on Open Library',b['url'])
+        saved=b['id'] in st.session_state.reading
+        st.button('Saved ✓' if saved else '＋ Reading list',key=key+'save',disabled=saved,on_click=save,args=(b,),width='stretch')
+        if online and st.button('Find similar',key=key+'similar',width='stretch'):
+            st.session_state.seed=b; st.session_state.related_result=None
+            st.session_state.pending_page='Similar books'; st.rerun()
 
 def cards(items,prefix,online=True):
     for i in range(0,len(items),3):
