@@ -1,125 +1,155 @@
 import html
 import re
+import os
+from datetime import date
 import pandas as pd
+import requests
 import streamlit as st
-from recommendation_core import load_artifacts,recommend
+from online_catalogue import search,query_for,related_query,rank_related
 
-st.set_page_config(page_title='BookLens | Intelligent Book Discovery',page_icon='📚',layout='wide')
+st.set_page_config(page_title='BookLens | Live Book Discovery',page_icon='📚',layout='wide')
 st.markdown('''<style>
-.block-container{max-width:1250px;padding-top:2rem;padding-bottom:3rem}
-.hero{background:linear-gradient(120deg,#19362c,#365747);border-radius:22px;padding:2.4rem;margin-bottom:1.5rem;color:#fff;box-shadow:0 12px 30px #17362c15}
-.hero small{color:#e9c98c;letter-spacing:.18em;font-weight:700}.hero h1{color:#fff;font-family:Georgia,serif;font-size:clamp(2rem,5vw,3.3rem);line-height:1.15;margin:.6rem 0}.hero p{color:#e0e9df;max-width:660px;margin:0;font-size:1rem}
-.bookcover{height:210px;background:linear-gradient(140deg,#d4c5a5,#f1e8d7);border-radius:12px;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;margin-bottom:12px}.bookcover img{height:100%;max-width:100%;object-fit:contain;position:relative}.bookcover .placeholder{position:absolute;color:#43594d;font-family:Georgia;font-size:1rem;padding:12px;text-align:center}.booktitle{font-family:Georgia,serif;font-size:1.12rem;font-weight:700;line-height:1.3;min-height:2.8em;overflow-wrap:anywhere}.bookauthor{font-size:.86rem;opacity:.8;margin:5px 0 9px}.pill{font-size:.8rem;border:1px solid #9aaea3;border-radius:20px;padding:4px 9px;display:inline-block;margin:2px 0}[data-testid="stMetric"]{border:1px solid #a6b9ac55;border-radius:14px;padding:14px}.stButton button{border-radius:9px}
+.block-container{max-width:1220px;padding-top:2rem;padding-bottom:3rem}
+.hero{background:linear-gradient(115deg,#19382c,#42634b);border-radius:22px;padding:2.3rem;color:#fff;margin-bottom:1.5rem}.hero small{color:#f3d8a2;letter-spacing:.16em;font-weight:700}.hero h1{color:white;font-family:Georgia,serif;font-size:clamp(1.9rem,4vw,3.3rem);line-height:1.12;margin:.6rem 0}.hero p{color:#e0e9df;max-width:720px;margin:0}.cover{height:215px;border-radius:11px;background:#e8ddc7;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;margin-bottom:12px}.cover span{position:absolute;color:#304b3b;text-align:center;font:1.1rem Georgia;padding:12px}.cover img{height:100%;max-width:100%;object-fit:contain;position:relative}.booktitle{font:700 1.1rem/1.35 Georgia;min-height:2.7em;overflow-wrap:anywhere}.author{font-size:.88rem;opacity:.85;margin:5px 0 8px}.stButton button{border-radius:9px}
 </style>''',unsafe_allow_html=True)
 
+@st.cache_data(ttl=3600,max_entries=256,show_spinner=False)
+def live(q,page=1,limit=18): return search(q,page,limit)
+
 @st.cache_resource
-def load(): return load_artifacts()
-try:
-    data=load()
-except Exception as exc:
-    st.error('BookLens could not load the saved recommendation artifacts. Check the models folder and Python dependencies.')
-    st.exception(exc)
-    st.stop()
-if 'reading' not in st.session_state: st.session_state.reading={}
+def research():
+    from recommendation_core import load_artifacts
+    return load_artifacts()
 
-def hero(label,title,description):
-    st.markdown(f'<div class="hero"><small>BOOKLENS / {label}</small><h1>{title}</h1><p>{description}</p></div>',unsafe_allow_html=True)
+for key,default in [('reading',{}),('online_query',''),('online_page',1),('seed',None),('related_result',None)]:
+    if key not in st.session_state: st.session_state[key]=default
 
-def text(v,default='Unknown'):
-    return default if pd.isna(v) or not str(v).strip() else str(v)
+def hero(label,title,desc):
+    st.markdown(f'<div class="hero"><small>BOOKLENS / {label}</small><h1>{title}</h1><p>{desc}</p></div>',unsafe_allow_html=True)
 
-def info(title, row=None):
-    if row is None:
-        row=data['catalogue'].loc[title] if title in data['catalogue'].index else {}
-    return {'Title':title,'Author':text(row.get('Book-Author','')),'ISBN':text(row.get('ISBN',''),''),'Publisher':text(row.get('Publisher',''),''),'Year':text(row.get('Year-Of-Publication',''),'')}
+def lookup(q,page=1,limit=18):
+    try:
+        with st.spinner('Searching Open Library…'): return live(q,page,limit)
+    except requests.HTTPError as exc:
+        code=exc.response.status_code if exc.response is not None else 0
+        st.warning('Open Library is rate limiting requests. Try again later.' if code==429 else f'Online catalogue unavailable (HTTP {code}). Try again later.')
+    except (requests.RequestException,ValueError,TypeError): st.warning('Could not reach the online catalogue. Try again later.')
+    return None
 
-def cover(b):
-    title=html.escape(b['Title']); isbn=re.sub(r'[^0-9Xx]','',b.get('ISBN',''))
-    url=f'https://covers.openlibrary.org/b/isbn/{isbn}-M.jpg?default=false' if len(isbn) in (10,13) else ''
-    pic=f'<img src="{url}" alt="" loading="lazy" referrerpolicy="no-referrer">' if url else ''
-    st.markdown(f'<div class="bookcover"><div class="placeholder">{title}</div>{pic}</div><div class="booktitle">{title}</div><div class="bookauthor">{html.escape(b["Author"])}</div>',unsafe_allow_html=True)
+def save(b): st.session_state.reading[b['id']]=b
 
-def card(b, key, details=''):
+def card(b,key,score=None,online=True):
     with st.container(border=True):
-        cover(b)
-        if details: st.caption(details)
-        saved=b['Title'] in st.session_state.reading
-        if st.button('✓ Saved' if saved else '＋ Reading list',key=key,use_container_width=True,disabled=saved):
-            st.session_state.reading[b['Title']]=b
-            st.rerun()
+        title=html.escape(b['title']); author=html.escape(', '.join(b['authors']) or 'Unknown author')
+        # Covers are constructed from validated numeric IDs or ISBNs, not arbitrary external HTML.
+        cover=html.escape(b.get('cover',''),quote=True)
+        img=f'<img src="{cover}" alt="" loading="lazy" referrerpolicy="no-referrer">' if cover else ''
+        st.markdown(f'<div class="cover"><span>{title}</span>{img}</div><div class="booktitle">{title}</div><div class="author">{author}</div>',unsafe_allow_html=True)
+        st.caption(str(b.get('year') or 'Year unavailable')+' · '+b['source'])
+        if b.get('rating') is not None:
+            st.caption(f"★ {float(b['rating']):.2f}/5 · {b.get('rating_count') or 0} ratings")
+        if score is not None: st.caption(f'Metadata similarity: {score:.1%}' if online else f'Research similarity: {score:.1%}')
+        if b.get('detail'): st.caption(b['detail'])
+        with st.expander('Book details'):
+            st.write('Subjects: '+(', '.join(b['subjects'][:8]) or 'Not available'))
+            if b.get('editions'): st.write(f"Editions: {b['editions']}")
+            if b.get('url'): st.link_button('View on Open Library',b['url'])
+        saved=b['id'] in st.session_state.reading
+        st.button('Saved ✓' if saved else '＋ Reading list',key=key+'save',disabled=saved,on_click=save,args=(b,),width='stretch')
+        if online and st.button('Find similar',key=key+'similar',width='stretch'):
+            st.session_state.seed=b; st.session_state.related_result=None
+            st.session_state.pending_page='Similar books'; st.rerun()
 
-def cards(items,prefix):
-    for offset in range(0,len(items),3):
+def cards(items,prefix,online=True):
+    for i in range(0,len(items),3):
         cols=st.columns(3)
-        for j,(b,detail) in enumerate(items[offset:offset+3]):
-            with cols[j]: card(b,f'{prefix}-{offset+j}',detail)
+        for j,(b,score) in enumerate(items[i:i+3]):
+            with cols[j]: card(b,f'{prefix}-{i+j}-{b["id"]}',score,online)
 
-def popular_info(row):
-    b=info(str(row['Book-Title']),row)
-    if not b['ISBN'] and b['Title'] in data['catalogue'].index:
-        b['ISBN']=info(b['Title'])['ISBN']
-    return b
+def set_search(q):
+    st.session_state.online_query=q; st.session_state.online_page=1
 
-st.sidebar.markdown('## 📚 BookLens')
-st.sidebar.caption('INTELLIGENT BOOK DISCOVERY')
-page=st.sidebar.radio('Explore',['Discover','Find similar books','Personalized discovery','My reading list','Behind the algorithm'],label_visibility='collapsed')
-st.sidebar.divider(); st.sidebar.caption(f"{len(data['titles']):,} titles in similarity engine · {len(st.session_state.reading)} saved")
-st.sidebar.markdown('[Source code](https://github.com/caroline-18/Book-Recommendation-System)')
-st.sidebar.caption('Research demo · No account or external API key required. Covers are requested from Open Library and may be unavailable.')
+if 'pending_page' in st.session_state:
+    st.session_state.nav=st.session_state.pop('pending_page')
+st.sidebar.title('📚 BookLens')
+st.sidebar.caption('LIVE BOOK DISCOVERY')
+page=st.sidebar.radio('Explore',['Discover & search','Similar books','My reading list','Original ML research','About'],key='nav')
+st.sidebar.divider(); st.sidebar.caption(f"{len(st.session_state.reading)} saved books · Online catalogue: Open Library")
+st.sidebar.markdown('[GitHub research project](https://github.com/caroline-18/Book-Recommendation-System)')
 
-if page=='Discover':
-    hero('DISCOVER','Your next great read starts here.','Explore reader favorites and find your next story through machine learning.')
-    for c,(label,value) in zip(st.columns(3),[('Book metadata records',f"{data['book_rows']:,}"),('Similarity catalogue',f"{len(data['titles']):,}"),('Popular books',len(data['popular']))]): c.metric(label,value)
-    st.subheader('Reader favorites'); st.caption('Original popularity ranking: at least 250 rating records, sorted by mean recorded rating (including zeros).')
-    query=st.text_input('Search popular books or authors',placeholder='Try a title or author…')
-    p=data['popular']; mask=p['Book-Title'].astype(str).str.contains(query,case=False,regex=False)|p['Book-Author'].astype(str).str.contains(query,case=False,regex=False)
-    p=p[mask].reset_index(drop=True)
-    if p.empty: st.info('No matching books in the popular catalogue.')
+if page=='Discover & search':
+    hero('DISCOVER','Find your next favorite story.','Search an evolving online book catalogue, explore genres and discover new authors.')
+    with st.form('search'):
+        a,b=st.columns([3,1]); term=a.text_input('Search books',placeholder='Title, author, topic or ISBN'); kind=b.selectbox('Search by',['All','Title','Author','Subject','ISBN'])
+        yr=st.selectbox('First published',['Any year',str(date.today().year),f'Since {date.today().year-4}'],index=0)
+        go=st.form_submit_button('Search online catalogue',type='primary')
+    if go:
+        if term.strip(): set_search(query_for(term,kind,0 if yr=='Any year' else int(yr.split()[-1])))
+        else: st.info('Enter a search term or select a genre below.')
+    st.subheader('Explore by genre')
+    genres=['Mystery','Romance','Fantasy','Science fiction','History','Biography','Self-help','Technology']
+    for i in range(0,len(genres),4):
+        for col,genre in zip(st.columns(4),genres[i:i+4]):
+            if col.button(genre,key='genre-'+genre,width='stretch'): set_search(query_for(genre,'Subject'))
+    if not st.session_state.online_query: st.info('Choose a genre or search for any book to begin. No local dataset is needed.')
     else:
-        num=(len(p)+8)//9; pg=st.selectbox('Page',range(1,num+1),format_func=lambda n:f'{n} of {num}')
-        cards([(popular_info(r),f"Mean rating {float(r['avg_ratings']):.2f}/10 · {int(r['num_ratings']):,} records") for _,r in p.iloc[(pg-1)*9:pg*9].iterrows()],f'pop-{pg}-{query}')
-elif page in ['Find similar books','Personalized discovery']:
-    single=page=='Find similar books'
-    hero('RECOMMEND','Find stories you will love.','Choose a favorite title or build a multi-book profile. Explore the similarity behind every suggestion.')
-    titles=data['titles']; default='1984' if '1984' in titles else titles[0]
-    if single: seeds=[st.selectbox('Choose a book',titles,index=titles.index(default),format_func=lambda t:f"{t} — {info(t)['Author']}")]
-    else: seeds=st.multiselect('Choose up to five favorite books',titles,default=[default],max_selections=5,format_func=lambda t:f"{t} — {info(t)['Author']}")
-    a,b=st.columns([2,1]); mode=a.radio('Recommendation method',['Collaborative','Metadata','Hybrid'],horizontal=True,index=0 if single else 2); limit=b.selectbox('Number of suggestions',[6,9,12,15],index=1)
-    weight=st.slider('Collaborative weight in hybrid score',0.,1.,.7,.05) if mode=='Hybrid' else .7
-    st.caption('Collaborative = original reader-pattern cosine similarity. Metadata = new character n-gram TF-IDF over title, author and publisher. Hybrid = weighted average. Scores are similarities, not probabilities or accuracy.')
-    if not seeds: st.info('Select at least one favorite to begin.')
+        q=st.session_state.online_query; pg=st.session_state.online_page
+        result=lookup(q,pg)
+        if result is not None:
+            st.subheader('Search results'); st.caption(f"{result['total']:,} matches reported by Open Library · Page {pg} · Catalogue metadata may be incomplete.")
+            if not result['books']: st.info('No books returned. Try another query.')
+            cards([(b,None) for b in result['books']],f'online-{pg}')
+            a,b=st.columns(2)
+            if a.button('← Previous page',disabled=pg<=1): st.session_state.online_page-=1; st.rerun()
+            if b.button('Next page →',disabled=pg*18>=result['total'] or not result['books']): st.session_state.online_page+=1; st.rerun()
+elif page=='Similar books':
+    hero('RECOMMEND','Discover your next chapter.','Choose any online book and rank related candidates using author, title and subject metadata.')
+    seed=st.session_state.seed
+    if not seed: st.info('Start from Discover & search and click Find similar on a book.')
     else:
-        results=recommend(data,seeds,mode,weight,limit)
-        st.subheader('Recommended for you')
-        cards([(info(r['Book-Title']),f"Similarity: {r['score']*100:.1f}%") for _,r in results.iterrows()],page)
-        with st.expander('Explore recommendation scores',expanded=False):
-            table=results.set_index('Book-Title')
-            st.bar_chart(table[['score','collaborative','metadata']])
-            st.dataframe(table.style.format('{:.3f}'),use_container_width=True)
-            st.download_button('Download recommendation scores',results.to_csv(index=False),'booklens_recommendations.csv','text/csv')
+        st.subheader(seed['title']); st.caption(', '.join(seed['authors']) or 'Unknown author')
+        st.caption('Live candidates are retrieved by author or subject. TF-IDF cosine similarity ranks those candidates; this is not a collaborative prediction or a probability.')
+        if st.button('Generate related books',type='primary') or st.session_state.related_result is None:
+            result=lookup(related_query(seed),1,50)
+            if result is not None: st.session_state.related_result=rank_related(seed,result['books'])
+        if st.session_state.related_result is not None:
+            if not st.session_state.related_result: st.info('No related books found with available metadata.')
+            cards(st.session_state.related_result,'related')
 elif page=='My reading list':
-    hero('LIBRARY','Make room for your next story.','Your saved books live in this browser session. Export your list to keep it.')
-    if not st.session_state.reading: st.info('Your reading list is empty. Save a book from Discover or Recommendations.')
+    hero('LIBRARY','Your personal bookshelf.','Save discoveries from the online catalogue or original research. Export to keep your list.')
+    if not st.session_state.reading: st.info('Your reading list is empty.')
     else:
-        for i,(t,b) in enumerate(list(st.session_state.reading.items())):
-            c1,c2=st.columns([4,1]); c1.write(f"**{t}** — {b['Author']}")
-            if c2.button('Remove',key=f'remove-{i}'):
-                del st.session_state.reading[t]; st.rerun()
-        st.download_button('Download reading list',pd.DataFrame(list(st.session_state.reading.values())).to_csv(index=False),'booklens_reading_list.csv','text/csv')
-        if st.button('Clear reading list'):
-            st.session_state.reading={}; st.rerun()
+        for i,(key,b) in enumerate(list(st.session_state.reading.items())):
+            a,c=st.columns([4,1]); a.write(b['title']+' — '+', '.join(b['authors']))
+            if c.button('Remove',key=f'remove-{i}'): del st.session_state.reading[key]; st.rerun()
+        df=pd.DataFrame([{'Title':b['title'],'Author':', '.join(b['authors']),'Year':b.get('year'),'Source':b['source'],'URL':b.get('url','')} for b in st.session_state.reading.values()])
+        st.download_button('Download reading list',df.to_csv(index=False),'booklens_reading_list.csv','text/csv')
+        st.caption('Saved books persist for the current Streamlit session only.')
+elif page=='Original ML research':
+    hero('RESEARCH','Explore the original recommender.','The original reader-rating model is separate from live online discovery.')
+    if st.checkbox('Load original saved recommendation model'):
+        try:
+            with st.spinner('Loading research artifacts…'): data=research()
+            from recommendation_core import recommend
+        except Exception as exc:
+            st.warning('The original research artifacts could not be loaded. Live online discovery is unaffected.'); st.code(type(exc).__name__+': '+str(exc)); st.stop()
+        titles=data['titles']; st.metric('Collaborative catalogue titles',len(titles))
+        if not titles: st.stop()
+        seeds=st.multiselect('Choose up to five books',titles,default=[titles[0]],max_selections=5)
+        mode=st.radio('Method',['Collaborative','Metadata','Hybrid'],horizontal=True)
+        weight=st.slider('Collaborative weight',0.,1.,.7,.05) if mode=='Hybrid' else .7
+        def oldbook(title,row):
+            def val(k):
+                v=row.get(k,''); return '' if pd.isna(v) else str(v)
+            isbn=re.sub(r'[^0-9Xx]','',val('ISBN'))
+            return {'id':'research:'+title,'title':title,'authors':[val('Book-Author') or 'Unknown author'],'subjects':[], 'year':val('Year-Of-Publication'),'cover':f'https://covers.openlibrary.org/b/isbn/{isbn}-M.jpg?default=false' if len(isbn) in (10,13) else '', 'source':'Original research'}
+        if seeds:
+            out=recommend(data,seeds,mode,weight,9)
+            cards([(oldbook(r['Book-Title'],data['catalogue'].loc[r['Book-Title']]),r['score']) for _,r in out.iterrows()],'research',False)
+            st.dataframe(out,width='stretch',hide_index=True)
+        with st.expander('Original popular books'):
+            popular=data['popular']; st.dataframe(popular[['Book-Title','Book-Author','num_ratings','avg_ratings']],width='stretch',hide_index=True)
+        st.caption('Original collaborative filtering is limited to its saved rating matrix. Metadata and hybrid extensions are exploratory, not independently validated.')
 else:
-    hero('RESEARCH','The science behind discovery.','A transparent look at the original recommender and the portfolio extensions.')
-    for c,(label,value) in zip(st.columns(3),[('Similarity catalogue',len(data['titles'])),('Reader columns',data['reader_count']),('Matrix dimensions',f"{len(data['titles'])} × {len(data['titles'])}")]): c.metric(label,value)
-    st.markdown('''### Original research pipeline
-1. Join book metadata and ratings by ISBN.
-2. Retain readers with more than 200 rating records and books with at least 50 records from those readers.
-3. Build a book–reader pivot table and fill missing ratings with zero.
-4. Compute item–item cosine similarities and rank the nearest neighbors.
-
-### New portfolio enhancements
-Metadata-based TF-IDF on title, author and publisher; weighted hybrid similarity; averaged multi-book profiles; interactive score exploration and a session reading list.
-
-### Limitations
-The original rating matrix treats missing and zero ratings alike. It may favor popular items and sparse user overlap can affect similarity. Metadata does not include book descriptions or genres. The new hybrid method has not been independently validated on held-out ratings, so no accuracy claim is made. Only aggregate counts and book metadata are displayed, not individual reader ratings or IDs. External cover availability is not guaranteed.''')
-    st.subheader('Popular catalogue rating records'); st.bar_chart(data['popular'].head(15).set_index('Book-Title')['num_ratings'])
+    hero('ABOUT','Two approaches to book discovery.','An evolving online catalogue alongside the original machine learning research.')
+    st.markdown('**Online discovery:** Open Library Search API, book cover IDs and metadata. Related books use TF-IDF cosine similarity on a bounded candidate set.\n\n**Original research:** Item-based collaborative filtering from historical ratings, with a separate metadata/hybrid extension.\n\n**Limitations:** Online metadata, publication years, ratings and cover availability depend on Open Library. Results are not a complete list of all published books. The service is cached for one hour and requests are rate limited. No reader-interaction data is collected for live recommendations. No full-text book downloads are provided.\n\n[Open Library](https://openlibrary.org/) · [API documentation](https://openlibrary.org/developers/api)')
